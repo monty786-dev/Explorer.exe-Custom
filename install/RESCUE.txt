@@ -1,0 +1,23 @@
+IF THE CONTAINER DOES NOT START AFTER INSTALLING
+=================================================
+
+1) The modern UI has a built-in safety net. If it does not finish starting (crash, hang, closed within a
+   few seconds), the NEXT start switches it off by itself and uses Wine's classic taskbar. So: just start
+   the container once or twice more. A note is written to  C:\windows\explorer_modern_ui_disabled.txt .
+   Turn it back on later with:   install_explorer.bat enable
+
+2) That cannot help if explorer.exe crashes before the modern UI code even runs (for example the build does
+   not match your Winlator's Wine version). Put the original back:
+     a) inside the container (if it still starts):   install_explorer.bat restore
+     b) from a Linux shell inside Winlator:           sh restore_explorer.sh
+     c) by hand, in EVERY folder that has an  explorer.exe.orig  file:
+          rename  explorer.exe  ->  explorer.exe.new
+          rename  explorer.exe.orig  ->  explorer.exe
+        The folders are:  <container>/.wine/drive_c/windows  (+ system32, syswow64)  and
+        <Winlator data>/files/imagefs/opt/wine/lib/wine/x86_64-windows  and  .../i386-windows
+        (also .../opt/installed-wine/<version>/lib/wine/...-windows).
+   Older tools of mine (explorer_orig folders) are handled by restore_explorer.sh as well.
+
+3) Nothing reachable: create a new container (fixes the container's own copies). If a NEW container also
+   fails, the copies in Wine's own folder are the problem: reinstall Winlator's system image.
+   Copy anything you need from your D: drive first - reinstalling can delete containers.
