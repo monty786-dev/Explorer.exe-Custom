@@ -1,0 +1,109 @@
+name: Build Winlator explorer.exe
+
+# Builds the modern explorer.exe (32-bit and 64-bit) from the SAME Wine source tree that Winlator's Wine is
+# built from, with the files in overlay/programs/explorer replacing Wine's own explorer sources.
+# Start it from the Actions tab: "Build Winlator explorer.exe" -> "Run workflow".
+
+on:
+  workflow_dispatch:
+    inputs:
+      wine_repo:
+        description: "Wine source repository (Winlator's custom Wine)"
+        required: false
+        default: "https://github.com/brunodev85/wine-10.10-custom.git"
+      wine_ref:
+        description: "Branch, tag or commit of that repository (empty = default branch)"
+        required: false
+        default: ""
+      allow_different_source:
+        description: "Build even if Wine's original explorer files differ from the ones this overlay was written for"
+        type: boolean
+        required: false
+        default: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Get this repository
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bison flex gettext pkg-config python3 file \
+            gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 \
+            binutils-mingw-w64-x86-64 binutils-mingw-w64-i686 mingw-w64-tools
+
+      - name: Get Winlator's Wine source
+        env:
+          WINE_REPO: ${{ inputs.wine_repo || 'https://github.com/brunodev85/wine-10.10-custom.git' }}
+          WINE_REF: ${{ inputs.wine_ref }}
+        run: |
+          if [ -n "$WINE_REF" ]; then
+            git clone --depth 1 --branch "$WINE_REF" "$WINE_REPO" wine
+          else
+            git clone --depth 1 "$WINE_REPO" wine
+          fi
+          test -d wine/programs/explorer || { echo "::error::wine/programs/explorer not found in $WINE_REPO"; exit 1; }
+          echo "WINE_REPO=$WINE_REPO" >> "$GITHUB_ENV"
+          echo "WINE_COMMIT=$(git -C wine rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Check that Wine's original explorer files match the overlay
+        env:
+          ALLOW: ${{ inputs.allow_different_source }}
+        run: |
+          bad=0
+          while read -r sum file; do
+            now=$(tr -d '\r' < "wine/programs/explorer/$file" | sha256sum | cut -d' ' -f1)
+            if [ "$now" != "$sum" ]; then echo "::warning::wine/programs/explorer/$file differs from the version this overlay was written for"; bad=1; fi
+          done < overlay/ORIGINAL_SHA256.txt
+          if [ "$bad" = 1 ] && [ "$ALLOW" != "true" ]; then
+            echo "::error::The Wine source differs from the one the overlay was written for. Re-run with 'allow_different_source' ticked to build anyway (it may not compile), or send the new files so the overlay can be updated."
+            exit 1
+          fi
+
+      - name: Put the modern explorer sources into the Wine tree
+        run: cp -v overlay/programs/explorer/* wine/programs/explorer/
+
+      - name: Configure Wine (cross build for Windows, 32 and 64 bit)
+        run: |
+          mkdir build
+          cd build
+          ../wine/configure --enable-archs=i386,x86_64 --disable-tests --without-x
+
+      - name: Build explorer.exe
+        run: |
+          cd build
+          make -j"$(nproc)" programs/explorer/x86_64-windows/explorer.exe programs/explorer/i386-windows/explorer.exe \
+            || { echo "Targeted build failed, building the whole tree instead"; make -j"$(nproc)"; }
+
+      - name: Collect the results
+        run: |
+          mkdir out
+          X64=$(find build/programs/explorer -name explorer.exe -path '*x86_64*' | head -1)
+          I386=$(find build/programs/explorer -name explorer.exe -path '*i386*' | head -1)
+          test -n "$X64" && test -n "$I386" || { echo "::error::explorer.exe was not built"; exit 1; }
+          cp "$X64"  out/explorer_x86_64.exe
+          cp "$I386" out/explorer_i386.exe
+          for f in out/*.exe; do
+            grep -q "Wine builtin DLL" "$f" || { echo "::error::$f lacks Wine's builtin signature"; exit 1; }
+          done
+          cp install/* out/
+          {
+            echo "Built from: $WINE_REPO"
+            echo "Wine commit: $WINE_COMMIT"
+            echo "Built on:   $(date -u)"
+            echo
+            file out/*.exe
+            sha256sum out/*.exe
+          } | tee out/BUILD_INFO.txt
+
+      - name: Upload (Actions tab -> this run -> Artifacts -> winlator-explorer)
+        uses: actions/upload-artifact@v4
+        with:
+          name: winlator-explorer
+          path: out/
+          if-no-files-found: error
