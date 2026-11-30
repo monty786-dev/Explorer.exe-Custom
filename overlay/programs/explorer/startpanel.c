@@ -594,7 +594,7 @@ static void draw_list( HDC hdc, const struct layout *L )
     if (content_h > view)
     {
         int th = max( S( 28 ), view * view / content_h );
-        int ty = L->list_top + (int)((long long)(view - th) * scroll_y / max( 1, content_h - view ));
+        int ty = L->list_top + MulDiv( view - th, scroll_y, max( 1, content_h - view ));
         SetRect( &rc, L->list_x + L->list_w - S( 6 ), ty, L->list_x + L->list_w - S( 3 ), ty + th );
         shell_round_rect( hdc, &rc, 1, shell_color( SHC_PANEL_BORDER ), CLR_INVALID );
     }
