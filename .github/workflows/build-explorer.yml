@@ -64,21 +64,49 @@ jobs:
             echo "::error::The Wine source differs from the one the overlay was written for. Re-run with 'allow_different_source' ticked to build anyway (it may not compile), or send the new files so the overlay can be updated."
             exit 1
           fi
+          echo "Wine's explorer sources match the overlay."
 
       - name: Put the modern explorer sources into the Wine tree
-        run: cp -v overlay/programs/explorer/* wine/programs/explorer/
+        run: |
+          # Only these files are copied, so a stray file in the repository can never end up in the Wine tree.
+          FILES="Makefile.in desktop.c explorer.c explorer.rc settingswnd.c shellui.c shellui.h startmenu.c startpanel.c systray.c taskbar.c"
+          for f in $FILES; do
+            test -f "overlay/programs/explorer/$f" || { echo "::error::overlay/programs/explorer/$f is missing from your repository"; exit 1; }
+            cp -v "overlay/programs/explorer/$f" "wine/programs/explorer/$f"
+          done
+          for f in overlay/programs/explorer/*; do
+            case " $FILES " in *" $(basename "$f") "*) ;; *) echo "::warning::ignoring unexpected file $f (you can delete it from the repository)";; esac
+          done
 
       - name: Configure Wine (cross build for Windows, 32 and 64 bit)
         run: |
           mkdir build
           cd build
-          ../wine/configure --enable-archs=i386,x86_64 --disable-tests --without-x
+          # --without-freetype / --without-x: only explorer.exe is needed, not Wine's fonts or X11 driver.
+          ../wine/configure --enable-archs=i386,x86_64 --disable-tests --without-x --without-freetype
 
       - name: Build explorer.exe
         run: |
+          set -o pipefail
           cd build
-          make -j"$(nproc)" programs/explorer/x86_64-windows/explorer.exe programs/explorer/i386-windows/explorer.exe \
-            || { echo "Targeted build failed, building the whole tree instead"; make -j"$(nproc)"; }
+          if make -j"$(nproc)" programs/explorer/x86_64-windows/explorer.exe programs/explorer/i386-windows/explorer.exe 2>&1 | tee ../build_targeted.log; then
+            echo "Targeted build finished."
+          elif grep -q "No rule to make target" ../build_targeted.log; then
+            echo "This Wine tree has no per-file target; building everything instead."
+            make -j"$(nproc)" 2>&1 | tee ../build_full.log
+          else
+            echo "::error::explorer.exe failed to compile - see the next step for the error lines"
+            exit 1
+          fi
+
+      - name: Show the compile errors (only when the build failed)
+        if: failure()
+        run: |
+          for f in build_targeted.log build_full.log; do
+            [ -f "$f" ] || continue
+            echo "================ errors in $f ================"
+            grep -n -B3 -A6 -E "error:|Error [0-9]+|undefined reference|No rule to make" "$f" | head -250 || true
+          done
 
       - name: Collect the results
         run: |
