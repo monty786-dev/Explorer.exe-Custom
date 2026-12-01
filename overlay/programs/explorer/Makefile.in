@@ -10,8 +10,5 @@ SOURCES = \
 	explorer.c \
 	explorer.rc \
 	settingswnd.c \
-	shellui.c \
 	startmenu.c \
-	startpanel.c \
-	systray.c \
-	taskbar.c
+	systray.c

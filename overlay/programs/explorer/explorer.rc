@@ -28,14 +28,43 @@ LANGUAGE LANG_ENGLISH, SUBLANG_DEFAULT
 
 STRINGTABLE
 {
-    IDS_EXPLORER_TITLE  "File Explorer"
+    IDS_EXPLORER_TITLE  "Wine Explorer"
     IDS_PATHBOX_LABEL   "Location:"
     IDS_START_LABEL     "Start"
     IDS_RUN             "&Run..."
     IDS_EXIT_LABEL      "E&xit desktop"
     IDS_EXIT_PROMPT     "Are you sure you want to close all programs and exit the virtual desktop?"
     IDS_DESKTOP_TITLE   "Wine Desktop"
+    IDS_TASKBAR_SETTINGS_MENU  "Taskbar settings..."
+    IDS_TASKBAR_SETTINGS_TITLE "Taskbar Settings"
 }
+
+IDD_TASKBAR_SETTINGS DIALOGEX 0, 0, 230, 150
+STYLE DS_MODALFRAME | DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Taskbar Settings"
+FONT 8, "MS Shell Dlg"
+BEGIN
+    LTEXT           "Taskbar height (px):", -1, 8, 10, 110, 8
+    EDITTEXT        IDC_TASKBAR_HEIGHT, 120, 8, 40, 12, ES_AUTOHSCROLL | ES_NUMBER
+    CONTROL         "", IDC_TASKBAR_HEIGHT_SPIN, "msctls_updown32",
+                    UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS, 160, 8, 11, 12
+
+    CONTROL         "Auto-hide taskbar", IDC_AUTOHIDE_CHECK, "BUTTON",
+                    BS_AUTOCHECKBOX | WS_TABSTOP, 8, 30, 150, 10
+
+    LTEXT           "Reveal strip width (px):", -1, 8, 48, 110, 8
+    EDITTEXT        IDC_REVEAL_WIDTH, 120, 46, 40, 12, ES_AUTOHSCROLL | ES_NUMBER
+    CONTROL         "", IDC_REVEAL_WIDTH_SPIN, "msctls_updown32",
+                    UDS_SETBUDDYINT | UDS_ALIGNRIGHT | UDS_ARROWKEYS, 160, 46, 11, 12
+
+    LTEXT           "Reveal strip alignment:", -1, 8, 66, 110, 8
+    COMBOBOX        IDC_REVEAL_ALIGN, 120, 64, 100, 60,
+                    CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+
+    DEFPUSHBUTTON   "OK", IDOK, 60, 124, 50, 14
+    PUSHBUTTON      "Cancel", IDCANCEL, 115, 124, 50, 14
+    PUSHBUTTON      "Apply", IDC_APPLY, 170, 124, 50, 14
+END
 
 LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
 

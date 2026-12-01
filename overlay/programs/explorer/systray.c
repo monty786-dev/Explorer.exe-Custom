@@ -30,7 +30,6 @@
 
 #include "explorer_private.h"
 #include "resource.h"
-#include "shellui.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(systray);
 
@@ -95,7 +94,15 @@ struct icon
 
 static struct list icon_list = LIST_INIT( icon_list );
 
-/* struct taskbar_button is declared in shellui.h */
+struct taskbar_button
+{
+    struct list entry;
+    HWND        hwnd;
+    HWND        button;
+    BOOL        active;
+    BOOL        visible;
+};
+
 static struct list taskbar_buttons = LIST_INIT( taskbar_buttons );
 
 static HWND tray_window;
@@ -106,7 +113,6 @@ static BOOL enable_taskbar; /* show full taskbar, with dedicated systray area */
 static BOOL show_systray; /* show a standalone systray window */
 static BOOL enable_dock; /* allow systray icons to be docked in the host systray */
 static BOOL no_tray_items; /* hide the systray and all systray icons */
-static BOOL modern_ui; /* Windows 10 style taskbar (see taskbar.c), classic Wine taskbar otherwise */
 
 static int icon_cx, icon_cy, tray_width, tray_height;
 static int start_button_width, taskbar_button_width;
@@ -116,6 +122,22 @@ static struct icon *balloon_icon;
 static HWND balloon_window;
 static POINT balloon_pos;
 static HICON start_icon;
+
+/* user-adjustable taskbar settings (height/auto-hide/reveal strip) */
+static int  taskbar_height_setting;   /* 0 = auto size from font metrics */
+static BOOL autohide_enabled;
+static int  reveal_width_setting = 2; /* pixels */
+static int  reveal_align_setting;     /* 0=left, 1=center, 2=right */
+static BOOL taskbar_autohidden;       /* currently collapsed to the reveal strip */
+static BOOL height_dragging;          /* user is dragging the top edge to resize */
+static int  height_drag_start_y;
+static int  height_drag_start_height;
+
+#define TASKBAR_MIN_HEIGHT   24
+#define TASKBAR_MAX_HEIGHT   96
+#define TASKBAR_DRAG_BORDER   4   /* pixels of hit-test area on the top edge */
+#define AUTOHIDE_POLL_TIMER   10
+#define AUTOHIDE_POLL_MS     150
 
 #define MIN_DISPLAYED 8
 #define ICON_BORDER  2
@@ -135,6 +157,14 @@ static LRESULT WINAPI tray_icon_wndproc( HWND hwnd, UINT msg, WPARAM wparam, LPA
 static void show_icon( struct icon *icon );
 static void hide_icon( struct icon *icon );
 static BOOL delete_icon( struct icon *icon );
+
+static void load_taskbar_settings(void);
+static void save_taskbar_settings(void);
+static void get_reveal_rect( RECT *rect );
+static void collapse_taskbar(void);
+static void expand_taskbar(void);
+static void CALLBACK autohide_poll( HWND hwnd, UINT msg, UINT_PTR id, DWORD time );
+static void update_autohide_state(void);
 
 static WNDCLASSEXW shell_traywnd_class =
 {
@@ -334,8 +364,6 @@ static void update_tooltip_text(struct icon *icon)
 static POINT get_icon_pos( struct icon *icon )
 {
     POINT pos;
-
-    if (enable_taskbar && modern_ui) return taskbar_modern_icon_pos( icon->display );
 
     if (enable_taskbar)
     {
@@ -807,7 +835,6 @@ static void sync_taskbar_buttons(void)
 
     if (!enable_taskbar) return;
     if (!IsWindowVisible( tray_window )) return;
-    if (modern_ui) { taskbar_modern_sync(); return; }
 
     LIST_FOR_EACH_ENTRY( win, &taskbar_buttons, struct taskbar_button, entry )
     {
@@ -960,13 +987,8 @@ static void add_taskbar_button( HWND hwnd )
 
     if (!(win = malloc( sizeof(*win) ))) return;
     win->hwnd = hwnd;
-    win->active = FALSE;
-    win->visible = FALSE;
-    if (modern_ui)
-        win->button = taskbar_create_button( tray_window, hwnd, win );
-    else
-        win->button = CreateWindowW( WC_BUTTONW, NULL, WS_CHILD | BS_OWNERDRAW,
-                                     0, 0, 0, 0, tray_window, (HMENU)hwnd, 0, 0 );
+    win->button = CreateWindowW( WC_BUTTONW, NULL, WS_CHILD | BS_OWNERDRAW,
+                                 0, 0, 0, 0, tray_window, (HMENU)hwnd, 0, 0 );
     list_add_tail( &taskbar_buttons, &win->entry );
 }
 
@@ -1025,8 +1047,7 @@ static void click_taskbar_button( HWND button )
 
     if (!hwnd)  /* start button */
     {
-        if (modern_ui) startpanel_toggle();
-        else do_startmenu( tray_window );
+        do_startmenu( tray_window );
         return;
     }
 
@@ -1062,9 +1083,205 @@ static void click_taskbar_button( HWND button )
 
 static void show_taskbar_contextmenu( HWND button, LPARAM lparam )
 {
-    ULONG_PTR id = GetWindowLongPtrW( button, GWLP_ID );
+    ULONG_PTR id;
 
+    if (button == tray_window)
+    {
+        /* right click on empty taskbar background, not on a button */
+        HMENU menu = CreatePopupMenu();
+        WCHAR label[64];
+        POINT pt;
+
+        pt.x = (SHORT)LOWORD( lparam );
+        pt.y = (SHORT)HIWORD( lparam );
+
+        if (LoadStringW( NULL, IDS_TASKBAR_SETTINGS_MENU, label, ARRAY_SIZE( label )))
+            AppendMenuW( menu, MF_STRING, ID_TASKBAR_SETTINGS_CMD, label );
+        else
+            AppendMenuW( menu, MF_STRING, ID_TASKBAR_SETTINGS_CMD, L"Taskbar settings..." );
+
+        TrackPopupMenu( menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, tray_window, NULL );
+        DestroyMenu( menu );
+        return;
+    }
+
+    id = GetWindowLongPtrW( button, GWLP_ID );
     if (id) SendNotifyMessageW( (HWND)id, WM_POPUPSYSTEMMENU, 0, lparam );
+}
+
+/* read taskbar height / auto-hide / reveal-strip settings from the registry,
+ * falling back to the built-in defaults if they are missing */
+static void load_taskbar_settings(void)
+{
+    HKEY hkey;
+    DWORD value, size, type;
+
+    taskbar_height_setting = 0;
+    autohide_enabled = FALSE;
+    reveal_width_setting = 2;
+    reveal_align_setting = 0;
+
+    if (RegOpenKeyW( HKEY_CURRENT_USER, L"Software\\Wine\\Explorer\\Taskbar", &hkey ))
+        return;
+
+    size = sizeof(value);
+    if (!RegQueryValueExW( hkey, L"Height", NULL, &type, (LPBYTE)&value, &size ) && type == REG_DWORD)
+        taskbar_height_setting = max( TASKBAR_MIN_HEIGHT, min( TASKBAR_MAX_HEIGHT, (int)value ));
+
+    size = sizeof(value);
+    if (!RegQueryValueExW( hkey, L"AutoHide", NULL, &type, (LPBYTE)&value, &size ) && type == REG_DWORD)
+        autohide_enabled = value != 0;
+
+    size = sizeof(value);
+    if (!RegQueryValueExW( hkey, L"RevealWidth", NULL, &type, (LPBYTE)&value, &size ) && type == REG_DWORD)
+        reveal_width_setting = max( 1, min( 10, (int)value ));
+
+    size = sizeof(value);
+    if (!RegQueryValueExW( hkey, L"RevealAlign", NULL, &type, (LPBYTE)&value, &size ) && type == REG_DWORD)
+        reveal_align_setting = max( 0, min( 2, (int)value ));
+
+    RegCloseKey( hkey );
+}
+
+/* persist the current taskbar height / auto-hide / reveal-strip settings */
+static void save_taskbar_settings(void)
+{
+    HKEY hkey;
+    DWORD value;
+
+    if (RegCreateKeyExW( HKEY_CURRENT_USER, L"Software\\Wine\\Explorer\\Taskbar", 0, NULL,
+                          0, KEY_SET_VALUE, NULL, &hkey, NULL ))
+    {
+        ERR( "failed to open/create taskbar settings key\n" );
+        return;
+    }
+
+    value = taskbar_height_setting;
+    RegSetValueExW( hkey, L"Height", 0, REG_DWORD, (BYTE *)&value, sizeof(value) );
+    value = autohide_enabled ? 1 : 0;
+    RegSetValueExW( hkey, L"AutoHide", 0, REG_DWORD, (BYTE *)&value, sizeof(value) );
+    value = reveal_width_setting;
+    RegSetValueExW( hkey, L"RevealWidth", 0, REG_DWORD, (BYTE *)&value, sizeof(value) );
+    value = reveal_align_setting;
+    RegSetValueExW( hkey, L"RevealAlign", 0, REG_DWORD, (BYTE *)&value, sizeof(value) );
+
+    RegCloseKey( hkey );
+}
+
+/* current screen-edge "reveal strip" rectangle used to detect the mouse while
+ * the taskbar is auto-hidden; only the bottom edge is implemented for now */
+static void get_reveal_rect( RECT *rect )
+{
+    int screen_w = GetSystemMetrics( SM_CXSCREEN );
+    int screen_h = GetSystemMetrics( SM_CYSCREEN );
+    int width = max( 1, reveal_width_setting );
+    int third = screen_w / 3;
+
+    SetRect( rect, 0, screen_h - width, screen_w, screen_h );
+
+    switch (reveal_align_setting)
+    {
+    case 1: /* center */
+        rect->left = (screen_w - third) / 2;
+        rect->right = rect->left + third;
+        break;
+    case 2: /* right */
+        rect->left = screen_w - third;
+        break;
+    default: /* left */
+        rect->right = third;
+        break;
+    }
+}
+
+static void collapse_taskbar(void)
+{
+    RECT rect;
+
+    if (taskbar_autohidden) return;
+    get_reveal_rect( &rect );
+    SetWindowPos( tray_window, HWND_TOPMOST, rect.left, rect.top, rect.right - rect.left,
+                  rect.bottom - rect.top, SWP_NOACTIVATE );
+    taskbar_autohidden = TRUE;
+}
+
+static void expand_taskbar(void)
+{
+    if (!taskbar_autohidden) return;
+    SetWindowPos( tray_window, HWND_TOPMOST, 0, GetSystemMetrics( SM_CYSCREEN ) - tray_height,
+                  tray_width, tray_height, SWP_NOACTIVATE );
+    taskbar_autohidden = FALSE;
+    sync_taskbar_buttons();
+}
+
+/* polled on a timer rather than WM_MOUSEMOVE, since the mouse is usually
+ * outside our window while the taskbar is collapsed */
+static void CALLBACK autohide_poll( HWND hwnd, UINT msg, UINT_PTR id, DWORD time )
+{
+    POINT pt;
+    RECT taskbar_rect;
+
+    if (!autohide_enabled || !enable_taskbar)
+    {
+        KillTimer( tray_window, AUTOHIDE_POLL_TIMER );
+        return;
+    }
+
+    GetCursorPos( &pt );
+
+    if (taskbar_autohidden)
+    {
+        RECT reveal;
+        get_reveal_rect( &reveal );
+        if (PtInRect( &reveal, pt )) expand_taskbar();
+    }
+    else if (!height_dragging)
+    {
+        GetWindowRect( tray_window, &taskbar_rect );
+        if (!PtInRect( &taskbar_rect, pt )) collapse_taskbar();
+    }
+}
+
+/* called whenever auto-hide is turned on/off from the settings dialog */
+static void update_autohide_state(void)
+{
+    if (!enable_taskbar) return;
+
+    if (autohide_enabled)
+    {
+        SetTimer( tray_window, AUTOHIDE_POLL_TIMER, AUTOHIDE_POLL_MS, autohide_poll );
+    }
+    else
+    {
+        KillTimer( tray_window, AUTOHIDE_POLL_TIMER );
+        if (taskbar_autohidden) expand_taskbar();
+    }
+}
+
+/* read-only accessor used by the settings dialog (settingswnd.c) */
+void get_taskbar_settings( int *height, BOOL *autohide, int *reveal_width, int *reveal_align )
+{
+    *height = taskbar_height_setting ? taskbar_height_setting : tray_height;
+    *autohide = autohide_enabled;
+    *reveal_width = reveal_width_setting;
+    *reveal_align = reveal_align_setting;
+}
+
+/* called by the settings dialog (settingswnd.c) when the user hits OK/Apply */
+void apply_taskbar_settings( int height, BOOL autohide, int reveal_width, int reveal_align )
+{
+    taskbar_height_setting = max( TASKBAR_MIN_HEIGHT, min( TASKBAR_MAX_HEIGHT, height ));
+    autohide_enabled = autohide;
+    reveal_width_setting = max( 1, min( 10, reveal_width ));
+    reveal_align_setting = max( 0, min( 2, reveal_align ));
+
+    save_taskbar_settings();
+
+    if (enable_taskbar)
+    {
+        do_show_systray();
+        update_autohide_state();
+    }
 }
 
 static void do_hide_systray(void)
@@ -1086,12 +1303,6 @@ static void do_show_systray(void)
         return;
     }
 
-    if (modern_ui)
-    {
-        taskbar_modern_show();
-        return;
-    }
-
     hdc = GetDC( 0 );
 
     ncm.cbSize = sizeof(NONCLIENTMETRICSW);
@@ -1109,44 +1320,20 @@ static void do_show_systray(void)
     DeleteObject( font );
 
     tray_width = GetSystemMetrics( SM_CXSCREEN );
-    tray_height = max( icon_cy, size.cy );
+    tray_height = taskbar_height_setting ? taskbar_height_setting : max( icon_cy, size.cy );
     start_button_width = size.cx;
+    taskbar_autohidden = FALSE;  /* re-evaluated by update_autohide_state() below */
     SetWindowPos( tray_window, 0, 0, GetSystemMetrics( SM_CYSCREEN ) - tray_height,
                   tray_width, tray_height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW );
     sync_taskbar_buttons();
+
+    if (autohide_enabled) collapse_taskbar();
 }
 
 static LRESULT WINAPI shell_traywnd_proc( HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam )
 {
     switch (msg)
     {
-    case WM_ERASEBKGND:
-    case WM_PAINT:
-    case WM_TIMER:
-    case WM_MOUSEMOVE:
-    case WM_MOUSELEAVE:
-    case WM_LBUTTONUP:
-    case WM_RBUTTONUP:
-        if (modern_ui) return taskbar_modern_proc( hwnd, msg, wparam, lparam );
-        return DefWindowProcW( hwnd, msg, wparam, lparam );
-
-    case WM_SHELL_SETTINGS_CHANGED:
-        if (modern_ui)
-        {
-            struct icon *icon;
-
-            taskbar_modern_apply();
-            LIST_FOR_EACH_ENTRY( icon, &icon_list, struct icon, entry )
-            {
-                POINT pos;
-                if (!icon->window || icon->display < 0) continue;
-                pos = get_icon_pos( icon );
-                SetWindowPos( icon->window, 0, pos.x, pos.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER );
-            }
-            sync_taskbar_buttons();
-        }
-        return 0;
-
     case WM_COPYDATA:
         return handle_incoming((HWND)wparam, (COPYDATASTRUCT *)lparam);
 
@@ -1184,6 +1371,11 @@ static LRESULT WINAPI shell_traywnd_proc( HWND hwnd, UINT msg, WPARAM wparam, LP
         break;
 
     case WM_COMMAND:
+        if (LOWORD(wparam) == ID_TASKBAR_SETTINGS_CMD)
+        {
+            show_taskbar_settings( tray_window );
+            break;
+        }
         if (HIWORD(wparam) == BN_CLICKED)
         {
             if (LOWORD(wparam) == TRAY_MINIMIZE_ALL || LOWORD(wparam) == TRAY_MINIMIZE_ALL_UNDO)
@@ -1193,6 +1385,71 @@ static LRESULT WINAPI shell_traywnd_proc( HWND hwnd, UINT msg, WPARAM wparam, LP
             }
             click_taskbar_button( (HWND)lparam );
         }
+        break;
+
+    case WM_SETCURSOR:
+        if (enable_taskbar && !taskbar_autohidden && !height_dragging)
+        {
+            POINT pt;
+            GetCursorPos( &pt );
+            ScreenToClient( hwnd, &pt );
+            if (pt.y >= 0 && pt.y <= TASKBAR_DRAG_BORDER)
+            {
+                SetCursor( LoadCursorW( 0, (const WCHAR *)IDC_SIZENS ) );
+                return TRUE;
+            }
+        }
+        return DefWindowProcW( hwnd, msg, wparam, lparam );
+
+    case WM_LBUTTONDOWN:
+    {
+        int y = (SHORT)HIWORD( lparam );
+
+        if (enable_taskbar && !taskbar_autohidden && y >= 0 && y <= TASKBAR_DRAG_BORDER)
+        {
+            POINT pt = { (SHORT)LOWORD( lparam ), (SHORT)HIWORD( lparam ) };
+
+            ClientToScreen( hwnd, &pt );
+            height_dragging = TRUE;
+            height_drag_start_y = pt.y;
+            height_drag_start_height = tray_height;
+            SetCapture( hwnd );
+        }
+        break;
+    }
+
+    case WM_MOUSEMOVE:
+        if (height_dragging)
+        {
+            POINT pt = { (SHORT)LOWORD( lparam ), (SHORT)HIWORD( lparam ) };
+            int new_height;
+
+            ClientToScreen( hwnd, &pt );
+            new_height = height_drag_start_height + (height_drag_start_y - pt.y);
+            new_height = max( TASKBAR_MIN_HEIGHT, min( TASKBAR_MAX_HEIGHT, new_height ));
+
+            if (new_height != tray_height)
+            {
+                tray_height = new_height;
+                SetWindowPos( tray_window, 0, 0, GetSystemMetrics( SM_CYSCREEN ) - tray_height,
+                              tray_width, tray_height, SWP_NOZORDER | SWP_NOACTIVATE );
+                sync_taskbar_buttons();
+            }
+        }
+        break;
+
+    case WM_LBUTTONUP:
+        if (height_dragging)
+        {
+            height_dragging = FALSE;
+            ReleaseCapture();
+            taskbar_height_setting = tray_height;
+            save_taskbar_settings();
+        }
+        break;
+
+    case WM_CAPTURECHANGED:
+        height_dragging = FALSE;
         break;
 
     case WM_CONTEXTMENU:
@@ -1310,36 +1567,17 @@ void initialize_systray( BOOL arg_using_root, BOOL arg_enable_shell, BOOL arg_sh
         return;
     }
 
-    if (enable_taskbar && shell_ui_modern())
-    {
-        static const struct taskbar_ops ops = { click_taskbar_button, show_taskbar_contextmenu, NULL, NULL };
-
-        modern_ui = taskbar_modern_init( tray_window, &ops );
-        if (!modern_ui) WARN( "the modern taskbar could not be initialized, using the classic taskbar\n" );
-    }
-
     ExtractIconExA( "shell32.dll", -40, NULL, &start_icon, 1 );
     LoadStringW( NULL, IDS_START_LABEL, start_label, ARRAY_SIZE( start_label ));
 
+    load_taskbar_settings();
+
     add_taskbar_button( 0 );
 
-    if (enable_taskbar) do_show_systray();
+    if (enable_taskbar)
+    {
+        do_show_systray();
+        update_autohide_state();
+    }
     else do_hide_systray();
-}
-
-/* ---- accessors used by the modern taskbar (taskbar.c) ---- */
-
-void tray_get_info( struct tray_info *info )
-{
-    info->window = tray_window;
-    info->icon_cx = icon_cx;
-    info->icon_cy = icon_cy;
-    info->nb_displayed = nb_displayed;
-    info->buttons = &taskbar_buttons;
-}
-
-/* ask the taskbar window to re-read the settings and lay itself out again */
-void tray_settings_changed(void)
-{
-    if (tray_window) PostMessageW( tray_window, WM_SHELL_SETTINGS_CHANGED, 0, 0 );
 }
