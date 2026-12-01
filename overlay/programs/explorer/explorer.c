@@ -34,7 +34,6 @@
 #include <shlwapi.h>
 #include <commoncontrols.h>
 #include <commctrl.h>
-#include "shellui.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(explorer);
 
@@ -439,13 +438,6 @@ static void make_explorer_window(parameters_struct *params)
     pathbox_height = MulDiv(PATHBOX_HEIGHT, dpiy, USER_DEFAULT_SCREEN_DPI);
     default_width = MulDiv(DEFAULT_WIDTH, dpix, USER_DEFAULT_SCREEN_DPI);
     default_height = MulDiv(DEFAULT_HEIGHT, dpiy, USER_DEFAULT_SCREEN_DPI);
-    if (shell_ui_wanted())   /* Windows 10 style proportions: taller toolbar and address bar, bigger window */
-    {
-        nav_toolbar_height = MulDiv(36, dpiy, USER_DEFAULT_SCREEN_DPI);
-        pathbox_height = MulDiv(28, dpiy, USER_DEFAULT_SCREEN_DPI);
-        default_width = min(MulDiv(960, dpix, USER_DEFAULT_SCREEN_DPI), GetSystemMetrics(SM_CXSCREEN) - 16);
-        default_height = min(MulDiv(600, dpiy, USER_DEFAULT_SCREEN_DPI), GetSystemMetrics(SM_CYSCREEN) - 48);
-    }
 
     info = calloc( 1, sizeof(explorer_info) );
     if(!info)
