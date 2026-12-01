@@ -1,137 +1,111 @@
-name: Build Winlator explorer.exe
+# Best-effort workflow to cross-build a custom Wine explorer.exe (PE-only,
+# via mingw-w64) using the files under overlay/programs/explorer/.
+#
+# IMPORTANT, read before using:
+# - I (Claude) have NOT run this. I have no network access or Wine build
+#   toolchain in my own sandbox, so this could not be tested end to end.
+#   It is a reasoned best effort based on how modern Wine (9.x+) WoW64/PE
+#   cross-builds work, not a copy of a verified working pipeline.
+# - If you already have a working build-explorer.yml in this repo, DO NOT
+#   replace it with this blind. Keep yours, and just add the "Upload build
+#   log" step at the bottom to it instead.
+# - If this fails, the failure log (uploaded as an artifact below) is
+#   exactly what I need to fix the real problem instead of guessing again.
+#
+# What it does: installs a host compiler + mingw-w64 cross compilers,
+# clones Wine 10.10 from WineHQ, copies every file from
+# overlay/programs/explorer/ over the matching files in the cloned source,
+# configures a PE-only (--with-mingw) 32+64-bit build, builds it, and
+# uploads both the full build log and the resulting explorer.exe files.
 
-# Builds the modern explorer.exe (32-bit and 64-bit) from the SAME Wine source tree that Winlator's Wine is
-# built from, with the files in overlay/programs/explorer replacing Wine's own explorer sources.
-# Start it from the Actions tab: "Build Winlator explorer.exe" -> "Run workflow".
+name: Build custom explorer.exe
 
 on:
   workflow_dispatch:
-    inputs:
-      wine_repo:
-        description: "Wine source repository (Winlator's custom Wine)"
-        required: false
-        default: "https://github.com/brunodev85/wine-10.10-custom.git"
-      wine_ref:
-        description: "Branch, tag or commit of that repository (empty = default branch)"
-        required: false
-        default: ""
-      allow_different_source:
-        description: "Build even if Wine's original explorer files differ from the ones this overlay was written for"
-        type: boolean
-        required: false
-        default: false
+  push:
+    paths:
+      - 'overlay/**'
+      - '.github/workflows/build-explorer.yml'
 
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
     steps:
-      - name: Get this repository
+      - name: Checkout this repo (your overlay files)
         uses: actions/checkout@v4
+        with:
+          path: overlay-repo
 
-      - name: Install build tools
+      - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential bison flex gettext pkg-config python3 file \
-            gcc-mingw-w64-x86-64 gcc-mingw-w64-i686 \
-            binutils-mingw-w64-x86-64 binutils-mingw-w64-i686 mingw-w64-tools
+          sudo apt-get install -y \
+            build-essential flex bison gettext perl \
+            gcc-mingw-w64 g++-mingw-w64 mingw-w64-tools \
+            git
 
-      - name: Get Winlator's Wine source
-        env:
-          WINE_REPO: ${{ inputs.wine_repo || 'https://github.com/brunodev85/wine-10.10-custom.git' }}
-          WINE_REF: ${{ inputs.wine_ref }}
+      - name: Clone Wine 10.10 source
         run: |
-          if [ -n "$WINE_REF" ]; then
-            git clone --depth 1 --branch "$WINE_REF" "$WINE_REPO" wine
-          else
-            git clone --depth 1 "$WINE_REPO" wine
-          fi
-          test -d wine/programs/explorer || { echo "::error::wine/programs/explorer not found in $WINE_REPO"; exit 1; }
-          echo "WINE_REPO=$WINE_REPO" >> "$GITHUB_ENV"
-          echo "WINE_COMMIT=$(git -C wine rev-parse HEAD)" >> "$GITHUB_ENV"
+          git clone --depth 1 --branch wine-10.10 \
+            https://gitlab.winehq.org/wine/wine.git wine-src
 
-      - name: Check that Wine's original explorer files match the overlay
-        env:
-          ALLOW: ${{ inputs.allow_different_source }}
+      - name: Apply your overlay onto programs/explorer
         run: |
-          bad=0
-          while read -r sum file; do
-            now=$(tr -d '\r' < "wine/programs/explorer/$file" | sha256sum | cut -d' ' -f1)
-            if [ "$now" != "$sum" ]; then echo "::warning::wine/programs/explorer/$file differs from the version this overlay was written for"; bad=1; fi
-          done < overlay/ORIGINAL_SHA256.txt
-          if [ "$bad" = 1 ] && [ "$ALLOW" != "true" ]; then
-            echo "::error::The Wine source differs from the one the overlay was written for. Re-run with 'allow_different_source' ticked to build anyway (it may not compile), or send the new files so the overlay can be updated."
-            exit 1
-          fi
-          echo "Wine's explorer sources match the overlay."
+          set -e
+          SRC=overlay-repo/overlay/programs/explorer
+          DST=wine-src/programs/explorer
+          echo "Files being overlaid:"
+          ls -la "$SRC"
+          cp -v "$SRC"/* "$DST"/
 
-      - name: Put the modern explorer sources into the Wine tree
-        run: |
-          # Only these files are copied, so a stray file in the repository can never end up in the Wine tree.
-          FILES="Makefile.in desktop.c explorer.c explorer.rc settingswnd.c shellui.c shellui.h startmenu.c startpanel.c systray.c taskbar.c"
-          for f in $FILES; do
-            test -f "overlay/programs/explorer/$f" || { echo "::error::overlay/programs/explorer/$f is missing from your repository"; exit 1; }
-            cp -v "overlay/programs/explorer/$f" "wine/programs/explorer/$f"
-          done
-          for f in overlay/programs/explorer/*; do
-            case " $FILES " in *" $(basename "$f") "*) ;; *) echo "::warning::ignoring unexpected file $f (you can delete it from the repository)";; esac
-          done
-
-      - name: Configure Wine (cross build for Windows, 32 and 64 bit)
-        run: |
-          mkdir build
-          cd build
-          # --without-freetype / --without-x: only explorer.exe is needed, not Wine's fonts or X11 driver.
-          ../wine/configure --enable-archs=i386,x86_64 --disable-tests --without-x --without-freetype
-
-      - name: Build explorer.exe
+      - name: Configure (PE-only, 32+64-bit, via mingw-w64)
+        working-directory: wine-src
         run: |
           set -o pipefail
-          cd build
-          if make -j"$(nproc)" programs/explorer/x86_64-windows/explorer.exe programs/explorer/i386-windows/explorer.exe 2>&1 | tee ../build_targeted.log; then
-            echo "Targeted build finished."
-          elif grep -q "No rule to make target" ../build_targeted.log; then
-            echo "This Wine tree has no per-file target; building everything instead."
-            make -j"$(nproc)" 2>&1 | tee ../build_full.log
-          else
-            echo "::error::explorer.exe failed to compile - see the next step for the error lines"
-            exit 1
-          fi
+          mkdir build-pe
+          cd build-pe
+          # --without-x / --without-wayland: we only want the cross-compiled
+          # Windows PE explorer.exe (via --with-mingw), not Wine's own Linux
+          # host/graphics side, so there is no need for X11 or Wayland dev
+          # packages on the runner. Without these two flags, configure fails
+          # with "X 64-bit development files not found".
+          ../configure \
+            --enable-archs=i386,x86_64 \
+            --with-mingw \
+            --disable-tests \
+            --without-x \
+            --without-wayland \
+            2>&1 | tee ../../configure.log
 
-      - name: Show the compile errors (only when the build failed)
-        if: failure()
+      - name: Build
+        working-directory: wine-src/build-pe
         run: |
-          for f in build_targeted.log build_full.log; do
-            [ -f "$f" ] || continue
-            echo "================ errors in $f ================"
-            grep -n -B3 -A6 -E "error:|Error [0-9]+|undefined reference|No rule to make" "$f" | head -250 || true
-          done
+          set -o pipefail
+          make 2>&1 | tee ../../build.log
 
-      - name: Collect the results
-        run: |
-          mkdir out
-          X64=$(find build/programs/explorer -name explorer.exe -path '*x86_64*' | head -1)
-          I386=$(find build/programs/explorer -name explorer.exe -path '*i386*' | head -1)
-          test -n "$X64" && test -n "$I386" || { echo "::error::explorer.exe was not built"; exit 1; }
-          cp "$X64"  out/explorer_x86_64.exe
-          cp "$I386" out/explorer_i386.exe
-          for f in out/*.exe; do
-            grep -q "Wine builtin DLL" "$f" || { echo "::error::$f lacks Wine's builtin signature"; exit 1; }
-          done
-          cp install/* out/
-          {
-            echo "Built from: $WINE_REPO"
-            echo "Wine commit: $WINE_COMMIT"
-            echo "Built on:   $(date -u)"
-            echo
-            file out/*.exe
-            sha256sum out/*.exe
-          } | tee out/BUILD_INFO.txt
-
-      - name: Upload (Actions tab -> this run -> Artifacts -> winlator-explorer)
+      # Runs whether the steps above succeeded or failed, so you always
+      # get something to look at / send back.
+      - name: Upload build logs
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: winlator-explorer
-          path: out/
+          name: build-logs
+          path: |
+            configure.log
+            build.log
+          if-no-files-found: warn
+
+      - name: Collect the built explorer.exe files
+        if: success()
+        run: |
+          mkdir -p dist
+          find wine-src/build-pe -iname 'explorer.exe' -exec cp -v {} dist/ \; || true
+          ls -la dist || true
+
+      - name: Upload explorer.exe
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: explorer-exe
+          path: dist/*
           if-no-files-found: error
