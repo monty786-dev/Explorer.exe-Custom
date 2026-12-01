@@ -26,7 +26,6 @@
 #include "wine/debug.h"
 #include "wine/list.h"
 #include "explorer_private.h"
-#include "shellui.h"
 #include "resource.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(explorer);
@@ -478,7 +477,7 @@ static void fill_menu(struct menu_item* item)
     }
 }
 
-void run_dialog(void)
+static void run_dialog(void)
 {
     void (WINAPI *pRunFileDlg)(HWND owner, HICON icon, const char *dir,
                                const char *title, const char *desc, DWORD flags);
@@ -492,7 +491,7 @@ void run_dialog(void)
     FreeLibrary(hShell32);
 }
 
-void shut_down(HWND hwnd)
+static void shut_down(HWND hwnd)
 {
     WCHAR prompt[256];
     int ret;

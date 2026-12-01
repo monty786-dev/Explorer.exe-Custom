@@ -33,7 +33,6 @@
 
 #include "wine/debug.h"
 #include "explorer_private.h"
-#include "shellui.h"
 #include "resource.h"
 
 WINE_DEFAULT_DEBUG_CHANNEL(explorer);
@@ -281,104 +280,6 @@ static void draw_launchers( HDC hdc, RECT update_rect )
     SetBkMode( hdc, mode );
 }
 
-/* ---- modern (Windows 10 style) desktop shortcuts ---- */
-
-static int launcher_hover = -1, launcher_selected = -1;
-static BOOL launcher_tracking;
-
-static int launcher_index( const struct launcher *launcher )
-{
-    unsigned int i;
-
-    if (!launcher) return -1;
-    for (i = 0; i < nb_launchers; i++) if (launchers[i] == launcher) return i;
-    return -1;
-}
-
-static RECT launcher_bounds( unsigned int index )
-{
-    RECT icon = get_icon_rect( index ), title = get_title_rect( index ), all;
-
-    UnionRect( &all, &icon, &title );
-    InflateRect( &all, 6, 6 );
-    return all;
-}
-
-static void draw_launchers_modern( HDC hdc, RECT update_rect )
-{
-    unsigned int i;
-
-    for (i = 0; i < nb_launchers; i++)
-    {
-        RECT dummy, icon = get_icon_rect( i ), title = get_title_rect( i ), all = launcher_bounds( i );
-
-        if (!IntersectRect( &dummy, &all, &update_rect )) continue;
-        shell_draw_launcher( hdc, &icon, &title, launchers[i]->icon, launchers[i]->title,
-                             (int)i == launcher_selected ? 2 : (int)i == launcher_hover ? 1 : 0 );
-    }
-}
-
-static void set_launcher_hover( HWND hwnd, int index )
-{
-    RECT rc;
-
-    if (index == launcher_hover) return;
-    if (launcher_hover >= 0 && (unsigned int)launcher_hover < nb_launchers)
-    {
-        rc = launcher_bounds( launcher_hover );
-        InvalidateRect( hwnd, &rc, TRUE );
-    }
-    launcher_hover = index;
-    if (index >= 0)
-    {
-        rc = launcher_bounds( index );
-        InvalidateRect( hwnd, &rc, TRUE );
-    }
-}
-
-static void set_launcher_selected( HWND hwnd, int index )
-{
-    RECT rc;
-
-    if (index == launcher_selected) return;
-    if (launcher_selected >= 0 && (unsigned int)launcher_selected < nb_launchers)
-    {
-        rc = launcher_bounds( launcher_selected );
-        InvalidateRect( hwnd, &rc, TRUE );
-    }
-    launcher_selected = index;
-    if (index >= 0)
-    {
-        rc = launcher_bounds( index );
-        InvalidateRect( hwnd, &rc, TRUE );
-    }
-}
-
-static void desktop_context_menu( HWND hwnd, int x, int y )
-{
-    const struct launcher *launcher = launcher_from_point( x, y );
-    HMENU menu = CreatePopupMenu();
-    POINT pt;
-    UINT cmd;
-
-    if (!menu) return;
-    pt.x = x; pt.y = y;
-    ClientToScreen( hwnd, &pt );
-    if (launcher) AppendMenuW( menu, MF_STRING, 1, L"Open" );
-    AppendMenuW( menu, MF_STRING, 2, L"Refresh" );
-    AppendMenuW( menu, MF_STRING, 3, L"Taskbar and Start settings" );
-    taskbar_menu_begin();
-    cmd = TrackPopupMenu( menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL );
-    taskbar_menu_end();
-    DestroyMenu( menu );
-    switch (cmd)
-    {
-    case 1: ShellExecuteW( NULL, L"open", launcher->path, NULL, NULL, 0 ); break;
-    case 2: InvalidateRect( hwnd, NULL, TRUE ); break;
-    case 3: shell_settings_window_open( hwnd ); break;
-    }
-}
-
 static WCHAR *append_path( const WCHAR *path, const WCHAR *filename, int len_filename )
 {
     int len_path = lstrlenW( path );
@@ -460,18 +361,6 @@ static WCHAR *build_title( const WCHAR *filename, int len )
     return ret;
 }
 
-/* icon of a .lnk file (used by the modern Start panel) */
-HICON shell_load_link_icon( const WCHAR *path, BOOL large )
-{
-    IShellLinkW *link;
-    HICON icon;
-
-    if (!(link = load_shelllink( path ))) return NULL;
-    icon = extract_icon( link, large );
-    IShellLinkW_Release( link );
-    return icon;
-}
-
 static BOOL add_launcher( const WCHAR *folder, const WCHAR *filename, int len_filename )
 {
     struct launcher *launcher;
@@ -493,7 +382,7 @@ static BOOL add_launcher( const WCHAR *folder, const WCHAR *filename, int len_fi
     launcher->icon = extract_icon( link, TRUE );
     launcher->title = build_title( filename, len_filename );
     IShellLinkW_Release( link );
-    if (launcher->title && (launcher->icon || shell_ui_modern()))
+    if (launcher->icon && launcher->title)
     {
         launchers[nb_launchers++] = launcher;
         return TRUE;
@@ -943,53 +832,9 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
     case WM_LBUTTONDBLCLK:
         if (!using_root && !nogui)
         {
-            const struct launcher *launcher = NULL;
-            if (!shell_ui_modern() || shell_cfg.desktop_icons)
-                launcher = launcher_from_point( (short)LOWORD(lp), (short)HIWORD(lp) );
+            const struct launcher *launcher = launcher_from_point( (short)LOWORD(lp), (short)HIWORD(lp) );
             if (launcher) ShellExecuteW( NULL, L"open", launcher->path, NULL, NULL, 0 );
         }
-        return 0;
-
-    case WM_MOUSEMOVE:
-        if (!using_root && !nogui && shell_ui_modern() && shell_cfg.desktop_icons)
-        {
-            if (!launcher_tracking)
-            {
-                TRACKMOUSEEVENT tme;
-                tme.cbSize = sizeof(tme); tme.dwFlags = TME_LEAVE; tme.hwndTrack = hwnd; tme.dwHoverTime = 0;
-                TrackMouseEvent( &tme );
-                launcher_tracking = TRUE;
-            }
-            set_launcher_hover( hwnd, launcher_index( launcher_from_point( (short)LOWORD(lp), (short)HIWORD(lp) ) ));
-            return 0;
-        }
-        break;
-
-    case WM_MOUSELEAVE:
-        launcher_tracking = FALSE;
-        if (shell_ui_modern()) set_launcher_hover( hwnd, -1 );
-        return 0;
-
-    case WM_LBUTTONDOWN:
-        if (!using_root && !nogui && shell_ui_modern())
-        {
-            if (startpanel_visible()) startpanel_hide();
-            set_launcher_selected( hwnd, shell_cfg.desktop_icons ?
-                                   launcher_index( launcher_from_point( (short)LOWORD(lp), (short)HIWORD(lp) ) ) : -1 );
-            return 0;
-        }
-        break;
-
-    case WM_RBUTTONUP:
-        if (!using_root && !nogui && shell_ui_modern())
-        {
-            desktop_context_menu( hwnd, (short)LOWORD(lp), (short)HIWORD(lp) );
-            return 0;
-        }
-        break;
-
-    case WM_SHELL_DESKTOP_REFRESH:
-        InvalidateRect( hwnd, NULL, TRUE );
         return 0;
 
     case WM_PAINT:
@@ -999,8 +844,7 @@ static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPAR
             if (!using_root && !nogui)
             {
                 PaintDesktop( ps.hdc );
-                if (!shell_ui_modern()) draw_launchers( ps.hdc, ps.rcPaint );
-                else if (shell_cfg.desktop_icons) draw_launchers_modern( ps.hdc, ps.rcPaint );
+                draw_launchers( ps.hdc, ps.rcPaint );
             }
             EndPaint( hwnd, &ps );
         }
@@ -1457,10 +1301,8 @@ void manage_desktop( WCHAR *arg )
         initialize_display_settings( width, height );
         initialize_appbar();
 
-        if (!using_root && enable_shell) shell_ui_init();   /* modern UI unless safe mode kicked in */
         initialize_systray( using_root, enable_shell, show_systray, no_tray_items );
         if (!using_root && enable_launchers) initialize_launchers( hwnd );
-        if (shell_ui_modern()) shell_apply_window_style();
 
         if ((shell32 = LoadLibraryW( L"shell32.dll" )) &&
             (pShellDDEInit = (void *)GetProcAddress( shell32, (LPCSTR)188)))
