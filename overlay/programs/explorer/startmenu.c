@@ -58,6 +58,53 @@ extern HICON extract_icon(IShellLinkW *link, BOOL large_icon);
 
 #define MENU_ID_RUN 1
 #define MENU_ID_EXIT 2
+#define MENU_ID_FILE_EXPLORER 3
+
+/* Launches a new instance of this same explorer.exe binary with the given
+ * command line arguments (e.g. L"/root,\"C:\\\\foo\""), which is how the
+ * native file-manager window (see explorer.c's make_explorer_window) is
+ * opened: explorer.exe acts as a file manager when started without
+ * /desktop. Using GetModuleFileNameW rather than a hardcoded path
+ * guarantees we relaunch this exact binary, wherever it's installed. */
+static BOOL spawn_explorer_window(const WCHAR *args)
+{
+    WCHAR self_path[MAX_PATH];
+    WCHAR cmdline[MAX_PATH * 3];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    BOOL ret;
+
+    if (!GetModuleFileNameW(NULL, self_path, ARRAY_SIZE(self_path)))
+    {
+        WARN( "GetModuleFileNameW failed, error %lu\n", GetLastError() );
+        return FALSE;
+    }
+
+    swprintf(cmdline, ARRAY_SIZE(cmdline), L"\"%s\" %s", self_path, args ? args : L"");
+
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+
+    ret = CreateProcessW(self_path, cmdline, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi);
+    if (!ret)
+    {
+        WARN( "failed to relaunch %s, error %lu\n", debugstr_w(self_path), GetLastError() );
+        return FALSE;
+    }
+
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return TRUE;
+}
+
+/* opens the native file-manager window for the given folder path */
+static void open_file_manager(const WCHAR *path)
+{
+    WCHAR args[MAX_PATH + 16];
+
+    swprintf(args, ARRAY_SIZE(args), L"/root,\"%s\"", path);
+    spawn_explorer_window(args);
+}
 
 static ULONG copy_pidls(struct menu_item* item, LPITEMIDLIST dest)
 {
@@ -97,6 +144,22 @@ static void exec_item(struct menu_item* item)
     SHELLEXECUTEINFOW sei;
 
     abs_pidl = build_pidl(item);
+
+    if (item->folder)
+    {
+        WCHAR path[MAX_PATH];
+
+        /* real filesystem folder: open our own file-manager window directly,
+         * instead of depending on a registry association round-trip */
+        if (SHGetPathFromIDListW(abs_pidl, path))
+        {
+            open_file_manager(path);
+            CoTaskMemFree(abs_pidl);
+            return;
+        }
+        /* virtual folder (Control Panel etc.) has no filesystem path; fall
+         * through to ShellExecuteExW below, same as before this change */
+    }
 
     ZeroMemory(&sei, sizeof(sei));
     sei.cbSize = sizeof(sei);
@@ -538,6 +601,8 @@ LRESULT menu_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
                 exec_item(item);
             else if (mii.wID == MENU_ID_RUN)
                 run_dialog();
+            else if (mii.wID == MENU_ID_FILE_EXPLORER)
+                spawn_explorer_window(L"");
             else if (mii.wID == MENU_ID_EXIT)
                 shut_down(hwnd);
 
@@ -593,6 +658,19 @@ void do_startmenu(HWND hwnd)
 
         AppendMenuW(root_menu.menuhandle, MF_SEPARATOR, 0, NULL);
     }
+
+    LoadStringW(NULL, IDS_FILE_EXPLORER_LABEL, label, ARRAY_SIZE(label));
+    mii.cbSize = sizeof(mii);
+    mii.fMask = MIIM_STRING|MIIM_ID|MIIM_BITMAP;
+    mii.dwTypeData = label;
+    mii.wID = MENU_ID_FILE_EXPLORER;
+
+    /* classic shell32.dll "My Computer" icon; falls back to a generic icon
+     * if this index doesn't resolve to it in this shell32 build */
+    ExtractIconExA("shell32.dll", -15, NULL, &hicon, 1);
+    root_menu.hbitmap = icon_to_bitmap(hicon);
+    mii.hbmpItem = root_menu.hbitmap;
+    InsertMenuItemW(root_menu.menuhandle, -1, TRUE, &mii);
 
     if (SUCCEEDED(SHGetSpecialFolderLocation(NULL, CSIDL_CONTROLS, &pidl)))
         add_shell_item(&root_menu, pidl);

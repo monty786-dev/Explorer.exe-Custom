@@ -30,6 +30,7 @@
 #define IDS_DESKTOP_TITLE 7
 #define IDS_TASKBAR_SETTINGS_MENU 8
 #define IDS_TASKBAR_SETTINGS_TITLE 9
+#define IDS_FILE_EXPLORER_LABEL 10
 
 /* taskbar settings dialog */
 #define IDD_TASKBAR_SETTINGS      100

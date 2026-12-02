@@ -135,6 +135,13 @@ static int  height_drag_start_height;
 
 #define TASKBAR_MIN_HEIGHT   24
 #define TASKBAR_MAX_HEIGHT   96
+
+/* Windows 10 style flat taskbar colors (dark theme) */
+#define WIN10_TASKBAR_BG        RGB(32,32,32)
+#define WIN10_BUTTON_ACTIVE_BG  RGB(60,60,60)
+#define WIN10_BUTTON_PRESSED_BG RGB(80,80,80)
+#define WIN10_ACCENT_COLOR      RGB(0,120,215)
+#define WIN10_TEXT_COLOR        RGB(255,255,255)
 #define TASKBAR_DRAG_BORDER   4   /* pixels of hit-test area on the top edge */
 #define AUTOHIDE_POLL_TIMER   10
 #define AUTOHIDE_POLL_MS     150
@@ -1012,31 +1019,85 @@ static void remove_taskbar_button( HWND hwnd )
     free( win );
 }
 
+/* draws a running window's small icon + title, left-aligned, in white, the
+ * way the Windows 10 taskbar renders its running-application buttons */
+static void draw_app_button_content( HDC hdc, const RECT *rect, HWND hwnd )
+{
+    static const int icon_size = 16;
+    HICON icon;
+    WCHAR title[256];
+    RECT text_rect = *rect;
+    HFONT old_font;
+    int x = rect->left + 6;
+    int y = (rect->top + rect->bottom - icon_size) / 2;
+
+    icon = (HICON)SendMessageW( hwnd, WM_GETICON, ICON_SMALL2, 0 );
+    if (!icon) icon = (HICON)SendMessageW( hwnd, WM_GETICON, ICON_SMALL, 0 );
+    if (!icon) icon = (HICON)GetClassLongPtrW( hwnd, GCLP_HICONSM );
+    if (icon) DrawIconEx( hdc, x, y, icon, icon_size, icon_size, 0, 0, DI_NORMAL );
+
+    if (!GetWindowTextW( hwnd, title, ARRAY_SIZE(title) )) title[0] = 0;
+
+    text_rect.left = x + icon_size + 6;
+    text_rect.right -= 4;
+
+    old_font = SelectObject( hdc, GetStockObject( DEFAULT_GUI_FONT ));
+    SetBkMode( hdc, TRANSPARENT );
+    SetTextColor( hdc, WIN10_TEXT_COLOR );
+    DrawTextW( hdc, title, -1, &text_rect, DT_LEFT | DT_VCENTER | DT_SINGLELINE |
+               DT_END_ELLIPSIS | DT_NOPREFIX );
+    SelectObject( hdc, old_font );
+}
+
+/* draws the Start button's icon, centered, with no text, matching the
+ * icon-only Start button on the Windows 10 taskbar */
+static void draw_start_button_content( HDC hdc, const RECT *rect )
+{
+    static const int icon_size = 20;
+    int x = (rect->left + rect->right - icon_size) / 2;
+    int y = (rect->top + rect->bottom - icon_size) / 2;
+
+    if (start_icon) DrawIconEx( hdc, x, y, start_icon, icon_size, icon_size, 0, 0, DI_NORMAL );
+}
+
 static void paint_taskbar_button( const DRAWITEMSTRUCT *dis )
 {
     RECT rect;
-    UINT flags = DC_TEXT;
+    HBRUSH brush;
+    COLORREF bg_color;
     struct taskbar_button *win = find_taskbar_button( LongToHandle( dis->CtlID ));
 
     if (!win) return;
     GetClientRect( dis->hwndItem, &rect );
-    DrawFrameControl( dis->hDC, &rect, DFC_BUTTON, DFCS_BUTTONPUSH | DFCS_ADJUSTRECT |
-                      ((dis->itemState & ODS_SELECTED) ? DFCS_PUSHED : 0 ));
+
+    if (dis->itemState & ODS_SELECTED)
+        bg_color = WIN10_BUTTON_PRESSED_BG;
+    else if (win->hwnd && win->active)
+        bg_color = WIN10_BUTTON_ACTIVE_BG;
+    else
+        bg_color = WIN10_TASKBAR_BG;
+
+    brush = CreateSolidBrush( bg_color );
+    FillRect( dis->hDC, &rect, brush );
+    DeleteObject( brush );
+
     if (win->hwnd)
     {
-        flags |= win->active ? DC_ACTIVE : DC_INBUTTON;
-        DrawCaptionTempW( win->hwnd, dis->hDC, &rect, 0, 0, NULL, flags );
+        if (win->active)
+        {
+            /* accent-colored "running/active" indicator along the bottom
+             * edge, matching the native Windows 10 taskbar */
+            RECT accent = rect;
+            accent.top = rect.bottom - 3;
+            brush = CreateSolidBrush( WIN10_ACCENT_COLOR );
+            FillRect( dis->hDC, &accent, brush );
+            DeleteObject( brush );
+        }
+        draw_app_button_content( dis->hDC, &rect, win->hwnd );
     }
     else /* start button */
     {
-        POINT point;
-
-        point.x = rect.left + 2;
-        point.y = (rect.bottom + rect.top - 16) / 2;
-        DrawIconEx( dis->hDC, point.x, point.y, start_icon, 16, 16, 0, 0, DI_NORMAL );
-        rect.left = point.x + 16;
-
-        DrawCaptionTempW( 0, dis->hDC, &rect, 0, 0, start_label, flags | DC_INBUTTON );
+        draw_start_button_content( dis->hDC, &rect );
     }
 }
 
@@ -1510,6 +1571,7 @@ void initialize_systray( BOOL arg_using_root, BOOL arg_enable_shell, BOOL arg_sh
 
     shell_traywnd_class.hIcon = LoadIconW( 0, (const WCHAR *)IDI_WINLOGO );
     shell_traywnd_class.hCursor = LoadCursorW( 0, (const WCHAR *)IDC_ARROW );
+    shell_traywnd_class.hbrBackground = CreateSolidBrush( WIN10_TASKBAR_BG );
     tray_icon_class.hIcon = shell_traywnd_class.hIcon;
     tray_icon_class.hCursor = shell_traywnd_class.hCursor;
 
