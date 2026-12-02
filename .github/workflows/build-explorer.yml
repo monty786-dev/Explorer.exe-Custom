@@ -102,9 +102,11 @@ jobs:
       - name: Collect the built explorer.exe files
         if: success()
         run: |
+          set -e
           mkdir -p dist
-          find wine-src/build-pe -iname 'explorer.exe' -exec cp -v {} dist/ \; || true
-          ls -la dist || true
+          cp -v wine-src/build-pe/programs/explorer/i386-windows/explorer.exe dist/explorer_i386.exe
+          cp -v wine-src/build-pe/programs/explorer/x86_64-windows/explorer.exe dist/explorer_x86_64.exe
+          ls -la dist
 
       - name: Upload explorer.exe
         if: success()
