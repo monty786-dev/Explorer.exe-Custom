@@ -64,10 +64,21 @@ jobs:
           set -o pipefail
           mkdir build-pe
           cd build-pe
+          # --without-x / --without-wayland / --without-freetype: we only
+          # want the cross-compiled Windows PE explorer.exe (via
+          # --with-mingw), not Wine's own Linux host/graphics/font side, so
+          # none of these Linux dev packages are needed on the runner.
+          # configure treats each of these as a hard error unless you
+          # explicitly opt out — expect that more of the same pattern may
+          # show up (one dependency discovered per configure run) until
+          # it gets past every hard-required optional check.
           ../configure \
             --enable-archs=i386,x86_64 \
             --with-mingw \
             --disable-tests \
+            --without-x \
+            --without-wayland \
+            --without-freetype \
             2>&1 | tee ../../configure.log
 
       - name: Build
