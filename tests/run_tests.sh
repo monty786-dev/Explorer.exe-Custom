@@ -4,7 +4,7 @@
 # (3) screenshots are rendered from the recorded drawing calls.   Needs gcc and python3 with Pillow.
 set -e
 cd "$(dirname "$0")"
-SRC=../overlay/programs/explorer
+SRC=../source/new
 for f in shellui taskbar startpanel settingswnd; do
   echo "== syntax check $f.c"
   gcc -fsyntax-only -std=gnu11 -fshort-wchar -Wall -Wextra -Werror -Wno-unused-parameter -Wno-sign-compare \
