@@ -1,1 +1,445 @@
-
+--- a/programs/explorer/desktop.c
++++ b/programs/explorer/desktop.c
+@@ -33,6 +33,7 @@
+ 
+ #include "wine/debug.h"
+ #include "explorer_private.h"
++#include "shellui.h"
+ #include "resource.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(explorer);
+@@ -280,6 +281,104 @@
+     SetBkMode( hdc, mode );
+ }
+ 
++/* ---- modern (Windows 10 style) desktop shortcuts ---- */
++
++static int launcher_hover = -1, launcher_selected = -1;
++static BOOL launcher_tracking;
++
++static int launcher_index( const struct launcher *launcher )
++{
++    unsigned int i;
++
++    if (!launcher) return -1;
++    for (i = 0; i < nb_launchers; i++) if (launchers[i] == launcher) return i;
++    return -1;
++}
++
++static RECT launcher_bounds( unsigned int index )
++{
++    RECT icon = get_icon_rect( index ), title = get_title_rect( index ), all;
++
++    UnionRect( &all, &icon, &title );
++    InflateRect( &all, 6, 6 );
++    return all;
++}
++
++static void draw_launchers_modern( HDC hdc, RECT update_rect )
++{
++    unsigned int i;
++
++    for (i = 0; i < nb_launchers; i++)
++    {
++        RECT dummy, icon = get_icon_rect( i ), title = get_title_rect( i ), all = launcher_bounds( i );
++
++        if (!IntersectRect( &dummy, &all, &update_rect )) continue;
++        shell_draw_launcher( hdc, &icon, &title, launchers[i]->icon, launchers[i]->title,
++                             (int)i == launcher_selected ? 2 : (int)i == launcher_hover ? 1 : 0 );
++    }
++}
++
++static void set_launcher_hover( HWND hwnd, int index )
++{
++    RECT rc;
++
++    if (index == launcher_hover) return;
++    if (launcher_hover >= 0 && (unsigned int)launcher_hover < nb_launchers)
++    {
++        rc = launcher_bounds( launcher_hover );
++        InvalidateRect( hwnd, &rc, TRUE );
++    }
++    launcher_hover = index;
++    if (index >= 0)
++    {
++        rc = launcher_bounds( index );
++        InvalidateRect( hwnd, &rc, TRUE );
++    }
++}
++
++static void set_launcher_selected( HWND hwnd, int index )
++{
++    RECT rc;
++
++    if (index == launcher_selected) return;
++    if (launcher_selected >= 0 && (unsigned int)launcher_selected < nb_launchers)
++    {
++        rc = launcher_bounds( launcher_selected );
++        InvalidateRect( hwnd, &rc, TRUE );
++    }
++    launcher_selected = index;
++    if (index >= 0)
++    {
++        rc = launcher_bounds( index );
++        InvalidateRect( hwnd, &rc, TRUE );
++    }
++}
++
++static void desktop_context_menu( HWND hwnd, int x, int y )
++{
++    const struct launcher *launcher = launcher_from_point( x, y );
++    HMENU menu = CreatePopupMenu();
++    POINT pt;
++    UINT cmd;
++
++    if (!menu) return;
++    pt.x = x; pt.y = y;
++    ClientToScreen( hwnd, &pt );
++    if (launcher) AppendMenuW( menu, MF_STRING, 1, L"Open" );
++    AppendMenuW( menu, MF_STRING, 2, L"Refresh" );
++    AppendMenuW( menu, MF_STRING, 3, L"Taskbar and Start settings" );
++    taskbar_menu_begin();
++    cmd = TrackPopupMenu( menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, NULL );
++    taskbar_menu_end();
++    DestroyMenu( menu );
++    switch (cmd)
++    {
++    case 1: ShellExecuteW( NULL, L"open", launcher->path, NULL, NULL, 0 ); break;
++    case 2: InvalidateRect( hwnd, NULL, TRUE ); break;
++    case 3: shell_settings_window_open( hwnd ); break;
++    }
++}
++
+ static WCHAR *append_path( const WCHAR *path, const WCHAR *filename, int len_filename )
+ {
+     int len_path = lstrlenW( path );
+@@ -361,6 +460,18 @@
+     return ret;
+ }
+ 
++/* icon of a .lnk file (used by the modern Start panel) */
++HICON shell_load_link_icon( const WCHAR *path, BOOL large )
++{
++    IShellLinkW *link;
++    HICON icon;
++
++    if (!(link = load_shelllink( path ))) return NULL;
++    icon = extract_icon( link, large );
++    IShellLinkW_Release( link );
++    return icon;
++}
++
+ static BOOL add_launcher( const WCHAR *folder, const WCHAR *filename, int len_filename )
+ {
+     struct launcher *launcher;
+@@ -382,7 +493,7 @@
+     launcher->icon = extract_icon( link, TRUE );
+     launcher->title = build_title( filename, len_filename );
+     IShellLinkW_Release( link );
+-    if (launcher->icon && launcher->title)
++    if (launcher->title && (launcher->icon || shell_ui_modern()))
+     {
+         launchers[nb_launchers++] = launcher;
+         return TRUE;
+@@ -832,11 +943,55 @@
+     case WM_LBUTTONDBLCLK:
+         if (!using_root && !nogui)
+         {
+-            const struct launcher *launcher = launcher_from_point( (short)LOWORD(lp), (short)HIWORD(lp) );
++            const struct launcher *launcher = NULL;
++            if (!shell_ui_modern() || shell_cfg.desktop_icons)
++                launcher = launcher_from_point( (short)LOWORD(lp), (short)HIWORD(lp) );
+             if (launcher) ShellExecuteW( NULL, L"open", launcher->path, NULL, NULL, 0 );
+         }
+         return 0;
+ 
++    case WM_MOUSEMOVE:
++        if (!using_root && !nogui && shell_ui_modern() && shell_cfg.desktop_icons)
++        {
++            if (!launcher_tracking)
++            {
++                TRACKMOUSEEVENT tme;
++                tme.cbSize = sizeof(tme); tme.dwFlags = TME_LEAVE; tme.hwndTrack = hwnd; tme.dwHoverTime = 0;
++                TrackMouseEvent( &tme );
++                launcher_tracking = TRUE;
++            }
++            set_launcher_hover( hwnd, launcher_index( launcher_from_point( (short)LOWORD(lp), (short)HIWORD(lp) ) ));
++            return 0;
++        }
++        break;
++
++    case WM_MOUSELEAVE:
++        launcher_tracking = FALSE;
++        if (shell_ui_modern()) set_launcher_hover( hwnd, -1 );
++        return 0;
++
++    case WM_LBUTTONDOWN:
++        if (!using_root && !nogui && shell_ui_modern())
++        {
++            if (startpanel_visible()) startpanel_hide();
++            set_launcher_selected( hwnd, shell_cfg.desktop_icons ?
++                                   launcher_index( launcher_from_point( (short)LOWORD(lp), (short)HIWORD(lp) ) ) : -1 );
++            return 0;
++        }
++        break;
++
++    case WM_RBUTTONUP:
++        if (!using_root && !nogui && shell_ui_modern())
++        {
++            desktop_context_menu( hwnd, (short)LOWORD(lp), (short)HIWORD(lp) );
++            return 0;
++        }
++        break;
++
++    case WM_SHELL_DESKTOP_REFRESH:
++        InvalidateRect( hwnd, NULL, TRUE );
++        return 0;
++
+     case WM_PAINT:
+         {
+             PAINTSTRUCT ps;
+@@ -844,7 +999,8 @@
+             if (!using_root && !nogui)
+             {
+                 PaintDesktop( ps.hdc );
+-                draw_launchers( ps.hdc, ps.rcPaint );
++                if (!shell_ui_modern()) draw_launchers( ps.hdc, ps.rcPaint );
++                else if (shell_cfg.desktop_icons) draw_launchers_modern( ps.hdc, ps.rcPaint );
+             }
+             EndPaint( hwnd, &ps );
+         }
+@@ -1301,8 +1457,10 @@
+         initialize_display_settings( width, height );
+         initialize_appbar();
+ 
++        if (!using_root && enable_shell) shell_ui_init();   /* modern UI unless safe mode kicked in */
+         initialize_systray( using_root, enable_shell, show_systray, no_tray_items );
+         if (!using_root && enable_launchers) initialize_launchers( hwnd );
++        if (shell_ui_modern()) shell_apply_window_style();
+ 
+         if ((shell32 = LoadLibraryW( L"shell32.dll" )) &&
+             (pShellDDEInit = (void *)GetProcAddress( shell32, (LPCSTR)188)))
+--- a/programs/explorer/explorer.c
++++ b/programs/explorer/explorer.c
+@@ -34,6 +34,7 @@
+ #include <shlwapi.h>
+ #include <commoncontrols.h>
+ #include <commctrl.h>
++#include "shellui.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(explorer);
+ 
+@@ -438,6 +439,13 @@
+     pathbox_height = MulDiv(PATHBOX_HEIGHT, dpiy, USER_DEFAULT_SCREEN_DPI);
+     default_width = MulDiv(DEFAULT_WIDTH, dpix, USER_DEFAULT_SCREEN_DPI);
+     default_height = MulDiv(DEFAULT_HEIGHT, dpiy, USER_DEFAULT_SCREEN_DPI);
++    if (shell_ui_wanted())   /* Windows 10 style proportions: taller toolbar and address bar, bigger window */
++    {
++        nav_toolbar_height = MulDiv(36, dpiy, USER_DEFAULT_SCREEN_DPI);
++        pathbox_height = MulDiv(28, dpiy, USER_DEFAULT_SCREEN_DPI);
++        default_width = min(MulDiv(960, dpix, USER_DEFAULT_SCREEN_DPI), GetSystemMetrics(SM_CXSCREEN) - 16);
++        default_height = min(MulDiv(600, dpiy, USER_DEFAULT_SCREEN_DPI), GetSystemMetrics(SM_CYSCREEN) - 48);
++    }
+ 
+     info = calloc( 1, sizeof(explorer_info) );
+     if(!info)
+--- a/programs/explorer/explorer.rc
++++ b/programs/explorer/explorer.rc
+@@ -28,7 +28,7 @@
+ 
+ STRINGTABLE
+ {
+-    IDS_EXPLORER_TITLE  "Wine Explorer"
++    IDS_EXPLORER_TITLE  "File Explorer"
+     IDS_PATHBOX_LABEL   "Location:"
+     IDS_START_LABEL     "Start"
+     IDS_RUN             "&Run..."
+--- a/programs/explorer/startmenu.c
++++ b/programs/explorer/startmenu.c
+@@ -26,6 +26,7 @@
+ #include "wine/debug.h"
+ #include "wine/list.h"
+ #include "explorer_private.h"
++#include "shellui.h"
+ #include "resource.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(explorer);
+@@ -477,7 +478,7 @@
+     }
+ }
+ 
+-static void run_dialog(void)
++void run_dialog(void)
+ {
+     void (WINAPI *pRunFileDlg)(HWND owner, HICON icon, const char *dir,
+                                const char *title, const char *desc, DWORD flags);
+@@ -491,7 +492,7 @@
+     FreeLibrary(hShell32);
+ }
+ 
+-static void shut_down(HWND hwnd)
++void shut_down(HWND hwnd)
+ {
+     WCHAR prompt[256];
+     int ret;
+--- a/programs/explorer/systray.c
++++ b/programs/explorer/systray.c
+@@ -30,6 +30,7 @@
+ 
+ #include "explorer_private.h"
+ #include "resource.h"
++#include "shellui.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(systray);
+ 
+@@ -94,15 +95,7 @@
+ 
+ static struct list icon_list = LIST_INIT( icon_list );
+ 
+-struct taskbar_button
+-{
+-    struct list entry;
+-    HWND        hwnd;
+-    HWND        button;
+-    BOOL        active;
+-    BOOL        visible;
+-};
+-
++/* struct taskbar_button is declared in shellui.h */
+ static struct list taskbar_buttons = LIST_INIT( taskbar_buttons );
+ 
+ static HWND tray_window;
+@@ -113,6 +106,7 @@
+ static BOOL show_systray; /* show a standalone systray window */
+ static BOOL enable_dock; /* allow systray icons to be docked in the host systray */
+ static BOOL no_tray_items; /* hide the systray and all systray icons */
++static BOOL modern_ui; /* Windows 10 style taskbar (see taskbar.c), classic Wine taskbar otherwise */
+ 
+ static int icon_cx, icon_cy, tray_width, tray_height;
+ static int start_button_width, taskbar_button_width;
+@@ -341,6 +335,8 @@
+ {
+     POINT pos;
+ 
++    if (enable_taskbar && modern_ui) return taskbar_modern_icon_pos( icon->display );
++
+     if (enable_taskbar)
+     {
+         pos.x = tray_width - icon_cx * (icon->display + 1);
+@@ -811,6 +807,7 @@
+ 
+     if (!enable_taskbar) return;
+     if (!IsWindowVisible( tray_window )) return;
++    if (modern_ui) { taskbar_modern_sync(); return; }
+ 
+     LIST_FOR_EACH_ENTRY( win, &taskbar_buttons, struct taskbar_button, entry )
+     {
+@@ -963,8 +960,13 @@
+ 
+     if (!(win = malloc( sizeof(*win) ))) return;
+     win->hwnd = hwnd;
+-    win->button = CreateWindowW( WC_BUTTONW, NULL, WS_CHILD | BS_OWNERDRAW,
+-                                 0, 0, 0, 0, tray_window, (HMENU)hwnd, 0, 0 );
++    win->active = FALSE;
++    win->visible = FALSE;
++    if (modern_ui)
++        win->button = taskbar_create_button( tray_window, hwnd, win );
++    else
++        win->button = CreateWindowW( WC_BUTTONW, NULL, WS_CHILD | BS_OWNERDRAW,
++                                     0, 0, 0, 0, tray_window, (HMENU)hwnd, 0, 0 );
+     list_add_tail( &taskbar_buttons, &win->entry );
+ }
+ 
+@@ -1023,7 +1025,8 @@
+ 
+     if (!hwnd)  /* start button */
+     {
+-        do_startmenu( tray_window );
++        if (modern_ui) startpanel_toggle();
++        else do_startmenu( tray_window );
+         return;
+     }
+ 
+@@ -1083,6 +1086,12 @@
+         return;
+     }
+ 
++    if (modern_ui)
++    {
++        taskbar_modern_show();
++        return;
++    }
++
+     hdc = GetDC( 0 );
+ 
+     ncm.cbSize = sizeof(NONCLIENTMETRICSW);
+@@ -1111,6 +1120,33 @@
+ {
+     switch (msg)
+     {
++    case WM_ERASEBKGND:
++    case WM_PAINT:
++    case WM_TIMER:
++    case WM_MOUSEMOVE:
++    case WM_MOUSELEAVE:
++    case WM_LBUTTONUP:
++    case WM_RBUTTONUP:
++        if (modern_ui) return taskbar_modern_proc( hwnd, msg, wparam, lparam );
++        return DefWindowProcW( hwnd, msg, wparam, lparam );
++
++    case WM_SHELL_SETTINGS_CHANGED:
++        if (modern_ui)
++        {
++            struct icon *icon;
++
++            taskbar_modern_apply();
++            LIST_FOR_EACH_ENTRY( icon, &icon_list, struct icon, entry )
++            {
++                POINT pos;
++                if (!icon->window || icon->display < 0) continue;
++                pos = get_icon_pos( icon );
++                SetWindowPos( icon->window, 0, pos.x, pos.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER );
++            }
++            sync_taskbar_buttons();
++        }
++        return 0;
++
+     case WM_COPYDATA:
+         return handle_incoming((HWND)wparam, (COPYDATASTRUCT *)lparam);
+ 
+@@ -1274,6 +1310,14 @@
+         return;
+     }
+ 
++    if (enable_taskbar && shell_ui_modern())
++    {
++        static const struct taskbar_ops ops = { click_taskbar_button, show_taskbar_contextmenu, NULL, NULL };
++
++        modern_ui = taskbar_modern_init( tray_window, &ops );
++        if (!modern_ui) WARN( "the modern taskbar could not be initialized, using the classic taskbar\n" );
++    }
++
+     ExtractIconExA( "shell32.dll", -40, NULL, &start_icon, 1 );
+     LoadStringW( NULL, IDS_START_LABEL, start_label, ARRAY_SIZE( start_label ));
+ 
+@@ -1282,3 +1326,20 @@
+     if (enable_taskbar) do_show_systray();
+     else do_hide_systray();
+ }
++
++/* ---- accessors used by the modern taskbar (taskbar.c) ---- */
++
++void tray_get_info( struct tray_info *info )
++{
++    info->window = tray_window;
++    info->icon_cx = icon_cx;
++    info->icon_cy = icon_cy;
++    info->nb_displayed = nb_displayed;
++    info->buttons = &taskbar_buttons;
++}
++
++/* ask the taskbar window to re-read the settings and lay itself out again */
++void tray_settings_changed(void)
++{
++    if (tray_window) PostMessageW( tray_window, WM_SHELL_SETTINGS_CHANGED, 0, 0 );
++}
